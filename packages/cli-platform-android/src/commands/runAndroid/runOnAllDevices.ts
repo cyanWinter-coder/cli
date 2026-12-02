@@ -25,6 +25,16 @@ import type {Flags} from '.';
 
 type AndroidProject = NonNullable<Config['project']['android']>;
 
+type DeviceResult = {
+  device?: string;
+  // Local status of "adb reverse" for this device. `false` means the dev server
+  // is not reachable through port forwarding, even if the app still launched.
+  adbReverse: boolean;
+  // Set when any of the per-device steps failed. Remaining steps for the
+  // device are cancelled once this is set, without affecting other devices.
+  error?: Error;
+};
+
 async function runOnAllDevices(
   args: Flags,
   cmd: string,
@@ -103,14 +113,134 @@ async function runOnAllDevices(
     throw createInstallError(error as any);
   }
 
-  (devices.length > 0 ? devices : [undefined]).forEach(
-    (device: string | void) => {
-      tryRunAdbReverse(args.port, device);
-      if (args.binaryPath && device) {
-        tryInstallAppOnDevice(args, adbPath, device, androidProject);
-      }
-      tryLaunchAppOnDevice(device, androidProject, adbPath, args);
-    },
+  // When no device is reported we keep the historical behavior of running the
+  // adb commands without a "-s" selector so a single connected device is used.
+  const targetDevices: Array<string | undefined> =
+    devices.length > 0 ? devices : [undefined];
+
+  const results: DeviceResult[] = [];
+
+  for (const device of targetDevices) {
+    const result = runOnDevice(device, args, adbPath, androidProject);
+    results.push(result);
+
+    // Per-device reporting is only new behavior for the multi-device case.
+    // With a single device the helper functions keep producing the same
+    // output as before, including the existing "adb reverse" warning.
+    if (targetDevices.length > 1) {
+      reportDeviceResult(result);
+    }
+  }
+
+  reportResults(results);
+}
+
+// Runs every step for a single device. A failing step cancels the remaining
+// steps for that device, but the error is captured so other devices keep going.
+function runOnDevice(
+  device: string | undefined,
+  args: Flags,
+  adbPath: string,
+  androidProject: AndroidProject,
+): DeviceResult {
+  const result: DeviceResult = {
+    device,
+    adbReverse: false,
+  };
+
+  try {
+    if (device && !adb.getDevices(adbPath).includes(device)) {
+      throw new CLIError(
+        `Device "${device}" disconnected before the app could be installed.`,
+      );
+    }
+
+    result.adbReverse = tryRunAdbReverse(args.port, device, adbPath);
+
+    if (args.binaryPath && device) {
+      tryInstallAppOnDevice(args, adbPath, device, androidProject);
+    }
+
+    tryLaunchAppOnDevice(device, androidProject, adbPath, args);
+  } catch (error) {
+    result.error = error as Error;
+  }
+
+  return result;
+}
+
+function deviceLabel(device?: string): string {
+  return device ? `"${device}"` : 'the connected device';
+}
+
+function reportDeviceResult(result: DeviceResult) {
+  const {device, adbReverse, error} = result;
+
+  if (error) {
+    logger.error(
+      `Failed to run the app on ${deviceLabel(device)}: ${error.message}`,
+    );
+    return;
+  }
+
+  if (!adbReverse) {
+    // The app launched, but port forwarding did not work — surface this as
+    // local state instead of treating the device as fully successful silently.
+    logger.warn(
+      `The app was launched on ${deviceLabel(
+        device,
+      )}, but "adb reverse" failed, so it may not be able to connect to the development server.`,
+    );
+    return;
+  }
+
+  logger.success(`Successfully launched the app on ${deviceLabel(device)}.`);
+}
+
+function reportResults(results: DeviceResult[]) {
+  const succeeded = results.filter(({error}) => !error);
+  const failed = results.filter(({error}) => error);
+
+  // Only print an aggregated tally when more than one device was targeted,
+  // so the single-device / emulator output stays unchanged.
+  if (results.length > 1) {
+    logger.info(
+      `App launch finished: ${succeeded.length} succeeded, ${failed.length} failed.`,
+    );
+
+    if (succeeded.length > 0) {
+      logger.success(
+        `Succeeded on: ${succeeded
+          .map(({device}) => deviceLabel(device))
+          .join(', ')}`,
+      );
+    }
+
+    if (failed.length > 0) {
+      logger.error(
+        `Failed on: ${failed
+          .map(
+            ({device, error}) => `${deviceLabel(device)} (${error?.message})`,
+          )
+          .join(', ')}`,
+      );
+    }
+  }
+
+  if (failed.length === 0) {
+    return;
+  }
+
+  // Preserve the previous single-device behavior of propagating the original
+  // error instead of wrapping it in an aggregate message.
+  if (results.length === 1) {
+    throw failed[0].error;
+  }
+
+  throw new CLIError(
+    `Failed to run the app on ${failed.length} of ${
+      results.length
+    } device(s): ${failed.map(({device}) => deviceLabel(device)).join(', ')}.`,
   );
 }
 

@@ -14,9 +14,9 @@ import getAdbPath from './getAdbPath';
 function tryRunAdbReverse(
   packagerPort: number | string,
   device?: string | void,
-) {
+  adbPath: string = getAdbPath(),
+): boolean {
   try {
-    const adbPath = getAdbPath();
     const adbArgs = ['reverse', `tcp:${packagerPort}`, `tcp:${packagerPort}`];
 
     // If a device is specified then tell adb to use it
@@ -28,12 +28,16 @@ function tryRunAdbReverse(
     logger.debug(`Running command "${adbPath} ${adbArgs.join(' ')}"`);
 
     execFileSync(adbPath, adbArgs, {stdio: 'inherit'});
+
+    return true;
   } catch (e) {
     logger.warn(
       `Failed to connect to development server using "adb reverse": ${
         (e as any).message
       }`,
     );
+
+    return false;
   }
 }
 
