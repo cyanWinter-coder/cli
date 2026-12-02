@@ -1,5 +1,8 @@
+import type Transaction from '../helpers/transaction';
+
 type CleanAssetsOptions = {
   platformPath: string;
+  transaction: Transaction;
 };
 
 type AndroidCleanAssetsOptions = CleanAssetsOptions & {

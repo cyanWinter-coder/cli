@@ -31,6 +31,7 @@ const copyAssetsAndroid: CopyAssets = (assetFiles, options) => {
     platformAssetsPath,
     shouldUseFontXMLFiles,
     isResourceFile,
+    transaction,
   } = options as AndroidCopyAssetsOptions;
   const isUsingKotlin = isProjectUsingKotlin(platformPath);
 
@@ -42,6 +43,7 @@ const copyAssetsAndroid: CopyAssets = (assetFiles, options) => {
         : path.basename(file);
       const filePath = path.join(platformAssetsPath, fileName);
       try {
+        transaction.capture(filePath);
         fs.copySync(file, filePath);
       } catch (e) {
         throw new CLIError(
@@ -151,6 +153,7 @@ const copyAssetsAndroid: CopyAssets = (assetFiles, options) => {
 
     if (fs.existsSync(xmlFilePath)) {
       // XML font file already exists, so we add new entries or replace existing ones.
+      transaction.capture(xmlFilePath);
       xmlObject = readAndParseFontXMLFile(xmlFilePath);
 
       fontFamilyData.files.forEach((file) => {
@@ -188,14 +191,13 @@ const copyAssetsAndroid: CopyAssets = (assetFiles, options) => {
 
     // Copy the font files to font folder.
     fontFamilyData.files.forEach((file) => {
+      const fontFilePath = path.join(
+        getFontResFolderPath(platformPath),
+        path.basename(file.name),
+      );
       try {
-        fs.copySync(
-          file.path,
-          path.join(
-            getFontResFolderPath(platformPath),
-            path.basename(file.name),
-          ),
-        );
+        transaction.capture(fontFilePath);
+        fs.copySync(file.path, fontFilePath);
       } catch (e) {
         throw new CLIError(
           `Failed to copy "${file.path}" font file.`,
@@ -205,6 +207,7 @@ const copyAssetsAndroid: CopyAssets = (assetFiles, options) => {
     });
 
     // Write the XML font file.
+    transaction.capture(xmlFilePath);
     writeFontXMLFile(xmlFilePath, xmlData);
 
     // Read MainApplication file.
@@ -235,6 +238,7 @@ const copyAssetsAndroid: CopyAssets = (assetFiles, options) => {
 
     try {
       // Write the modified contents to MainApplication file.
+      transaction.capture(mainApplicationFilePath);
       fs.writeFileSync(mainApplicationFilePath, mainApplicationFileData);
     } catch (e) {
       throw new CLIError(

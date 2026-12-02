@@ -16,6 +16,7 @@ import cleanAndroidAssets from './tools/cleanAssets/android';
 import cleanIOSAssets from './tools/cleanAssets/ios';
 import copyAndroidAssets from './tools/copyAssets/android';
 import copyIOSAssets from './tools/copyAssets/ios';
+import Transaction from './tools/helpers/transaction';
 import linkPlatform, {
   LinkOptions,
   LinkOptionsPerExt,
@@ -222,9 +223,36 @@ async function linkAssets(_argv: string[], ctx: CLIConfig): Promise<void> {
 
   logger.info('Linking your assets...');
 
-  [androidLinkPlatformOptions, iosLinkPlatformOptions]
-    .filter(({enabled, platformConfig}) => enabled && platformConfig.exists)
-    .forEach(linkPlatform);
+  // A single transaction is shared by every platform: if linking fails on
+  // either Android or iOS, all changes made during this run are rolled back,
+  // so the two platforms never end up in inconsistent states.
+  const transaction = new Transaction();
+
+  const enabledPlatforms = [
+    androidLinkPlatformOptions,
+    iosLinkPlatformOptions,
+  ].filter(({enabled, platformConfig}) => enabled && platformConfig.exists);
+
+  // Capture the current manifests up-front. A missing manifest is recorded as
+  // non-existent, so a rollback removes a manifest that was created during
+  // this run instead of leaving a stale one behind.
+  enabledPlatforms.forEach(({platformConfig}) => {
+    transaction.capture(
+      path.resolve(platformConfig.path, 'link-assets-manifest.json'),
+    );
+  });
+
+  try {
+    enabledPlatforms.forEach((platformOptions) =>
+      linkPlatform({...platformOptions, transaction}),
+    );
+  } catch (error) {
+    transaction.rollback();
+    transaction.cleanup();
+    throw error;
+  }
+
+  transaction.cleanup();
 
   logger.success('Done 🎉');
 }

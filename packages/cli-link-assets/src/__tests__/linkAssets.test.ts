@@ -215,7 +215,6 @@ const testBaseProjectStructure = (isKotlinProject = true) => {
 
 beforeEach(() => {
   cleanup(DIR);
-  jest.resetModules();
   jest.clearAllMocks();
 });
 
@@ -584,5 +583,270 @@ describe('linkAssets', () => {
         readIOSLinkAssetsManifestFile(),
       ),
     ).toMatchSnapshot();
+  });
+
+  it('should fail before copying when Android resource names conflict across extensions', async () => {
+    writeFiles(DIR, baseProjectKotlin);
+    await linkAssets([], configMock as CLIConfig);
+
+    // "icon.png" and "icon.jpg" both resolve to the Android "icon" resource.
+    writeFiles(DIR, {
+      'assets/shared/icon.png': Buffer.from('png-content'),
+      'assets/shared/icon.jpg': Buffer.from('jpg-content'),
+    });
+
+    await expect(linkAssets([], configMock as CLIConfig)).rejects.toThrow(
+      /conflicting Android resource names/,
+    );
+
+    // Nothing was copied: the failure happens before the linking starts.
+    expect(() =>
+      fs.readFileSync(
+        path.resolve(DIR, 'android/app/src/main/res/drawable/icon.png'),
+      ),
+    ).toThrow();
+    expect(() =>
+      fs.readFileSync(
+        path.resolve(DIR, 'android/app/src/main/res/drawable/icon.jpg'),
+      ),
+    ).toThrow();
+    // The manifest keeps describing the previous, consistent state.
+    expect(() => readAndroidLinkAssetsManifestFile()).not.toThrow();
+  });
+
+  it('should fail before copying when Android resource names differ only in casing', async () => {
+    writeFiles(DIR, baseProjectKotlin);
+    await linkAssets([], configMock as CLIConfig);
+
+    writeFiles(DIR, {
+      'assets/shared/Logo.png': Buffer.from('upper-case-logo'),
+      'assets/shared/logo.png': Buffer.from('lower-case-logo'),
+    });
+
+    await expect(linkAssets([], configMock as CLIConfig)).rejects.toThrow(
+      /conflicting Android resource names/,
+    );
+
+    expect(() =>
+      fs.readFileSync(
+        path.resolve(DIR, 'android/app/src/main/res/drawable/logo.png'),
+      ),
+    ).toThrow();
+  });
+
+  it('should fail before copying when Android font resources conflict across extensions', async () => {
+    writeFiles(DIR, baseProjectKotlin);
+    await linkAssets([], configMock as CLIConfig);
+
+    // "custom-font.ttf" and "custom-font.otf" both resolve to the same
+    // "custom_font" Android font resource.
+    writeFiles(DIR, {
+      'assets/shared/fonts/custom-font.ttf': fixtureFiles.montserratRegularFont,
+      'assets/shared/fonts/custom-font.otf': fixtureFiles.firaCodeRegularFont,
+    });
+
+    await expect(linkAssets([], configMock as CLIConfig)).rejects.toThrow(
+      /conflicting Android resource names/,
+    );
+
+    expect(
+      fs.existsSync(
+        path.resolve(DIR, 'android/app/src/main/res/font/custom_font.ttf'),
+      ),
+    ).toBe(false);
+    expect(
+      fs.existsSync(
+        path.resolve(DIR, 'android/app/src/main/res/font/custom_font.otf'),
+      ),
+    ).toBe(false);
+  });
+
+  it('should roll back copied Android assets when the linking fails halfway', async () => {
+    writeFiles(DIR, baseProjectKotlin);
+    await linkAssets([], configMock as CLIConfig);
+
+    const previousPng = readImagePngFile();
+    const previousManifest = readAndroidLinkAssetsManifestFile();
+
+    // Two new images with distinct resource names land in the same drawable
+    // folder. Making the second destination a directory causes its copy to
+    // fail after the first copy already succeeded, simulating a failure
+    // halfway through the linking.
+    writeFiles(DIR, {
+      'assets/shared/first-new-image.png': Buffer.from('first-new-png-content'),
+      'assets/shared/second-new-image.jpg': Buffer.from(
+        'second-new-jpg-content',
+      ),
+    });
+    fs.mkdirSync(
+      path.resolve(
+        DIR,
+        'android/app/src/main/res/drawable/second_new_image.jpg',
+      ),
+      {recursive: true},
+    );
+
+    await expect(linkAssets([], configMock as CLIConfig)).rejects.toThrow(
+      /Failed to copy/,
+    );
+
+    // The file copied before the failure is removed by the rollback.
+    expect(() =>
+      fs.readFileSync(
+        path.resolve(
+          DIR,
+          'android/app/src/main/res/drawable/first_new_image.png',
+        ),
+      ),
+    ).toThrow();
+    // Files that existed before the run are restored untouched.
+    expect(readImagePngFile()).toEqual(previousPng);
+    expect(readAndroidLinkAssetsManifestFile()).toEqual(previousManifest);
+
+    // Removing the cause of the failure and re-running links both assets,
+    // proving the rollback left the project in a consistent, retryable state.
+    fs.rmSync(
+      path.resolve(
+        DIR,
+        'android/app/src/main/res/drawable/second_new_image.jpg',
+      ),
+      {recursive: true, force: true},
+    );
+    await linkAssets([], configMock as CLIConfig);
+
+    expect(
+      fs.readFileSync(
+        path.resolve(
+          DIR,
+          'android/app/src/main/res/drawable/first_new_image.png',
+        ),
+      ),
+    ).toEqual(Buffer.from('first-new-png-content'));
+    expect(
+      fs.readFileSync(
+        path.resolve(
+          DIR,
+          'android/app/src/main/res/drawable/second_new_image.jpg',
+        ),
+      ),
+    ).toEqual(Buffer.from('second-new-jpg-content'));
+  });
+
+  it('should roll back every platform when the iOS linking fails halfway', async () => {
+    writeFiles(DIR, baseProjectKotlin);
+    await linkAssets([], configMock as CLIConfig);
+
+    const previousPbxproj = fs.readFileSync(
+      path.resolve(DIR, fixtureFilePaths.projectPbxproj),
+    );
+    const previousPlist = readInfoPlistFile();
+    const previousResourcesGroupLength =
+      getIOSProjectResourcesGroup()?.children.length;
+    const previousAndroidManifest = readAndroidLinkAssetsManifestFile();
+    const previousIOSManifest = readIOSLinkAssetsManifestFile();
+    const previousDrawableFiles = fs.readdirSync(
+      path.resolve(DIR, 'android/app/src/main/res/drawable'),
+    );
+
+    // The pbxproj write succeeds, then writing the plist fails, so the
+    // pbxproj change has to be restored by the rollback.
+    const writePlistModule = require('../tools/helpers/xcode/writePlist');
+    const writePlistSpy = jest
+      .spyOn(writePlistModule, 'default')
+      .mockImplementation(() => {
+        throw new Error('Simulated plist write failure');
+      });
+
+    // The new image is linked on Android first; when iOS fails afterwards,
+    // the shared transaction must undo the already finished Android work too.
+    writeFiles(DIR, {
+      'assets/shared/extra-image.png': Buffer.from('extra-image-content'),
+    });
+
+    await expect(linkAssets([], configMock as CLIConfig)).rejects.toThrow(
+      /Simulated plist write failure/,
+    );
+
+    writePlistSpy.mockRestore();
+
+    // Both Xcode files are restored to their state from before the failed run.
+    expect(
+      fs.readFileSync(path.resolve(DIR, fixtureFilePaths.projectPbxproj)),
+    ).toEqual(previousPbxproj);
+    expect(readInfoPlistFile()).toEqual(previousPlist);
+    expect(getIOSProjectResourcesGroup()?.children.length).toBe(
+      previousResourcesGroupLength,
+    );
+
+    // The Android changes from this run are rolled back as well, keeping both
+    // platforms consistent instead of leaving Android half-migrated.
+    expect(
+      fs.existsSync(
+        path.resolve(DIR, 'android/app/src/main/res/drawable/extra_image.png'),
+      ),
+    ).toBe(false);
+    expect(
+      fs.readdirSync(path.resolve(DIR, 'android/app/src/main/res/drawable')),
+    ).toEqual(previousDrawableFiles);
+    expect(readAndroidLinkAssetsManifestFile()).toEqual(
+      previousAndroidManifest,
+    );
+    expect(readIOSLinkAssetsManifestFile()).toEqual(previousIOSManifest);
+
+    // After the failure is gone, re-running links the new asset on both
+    // platforms successfully.
+    await linkAssets([], configMock as CLIConfig);
+    expect(
+      getIOSProjectResourcesGroup()?.children.some(
+        (r) => r.comment === 'extra-image.png',
+      ),
+    ).toBeTruthy();
+    expect(
+      fs.existsSync(
+        path.resolve(DIR, 'android/app/src/main/res/drawable/extra_image.png'),
+      ),
+    ).toBe(true);
+  });
+
+  it('should stay idempotent when link-assets is run repeatedly', async () => {
+    writeFiles(DIR, baseProjectKotlin);
+
+    await linkAssets([], configMock as CLIConfig);
+
+    const androidManifestAfterFirstRun = readAndroidLinkAssetsManifestFile();
+    const iosManifestAfterFirstRun = readIOSLinkAssetsManifestFile();
+    const mainApplicationAfterFirstRun = readMainApplicationKotlinFile();
+    const latoXmlAfterFirstRun = readLatoXMLFontFile();
+    const infoPlistAfterFirstRun = readInfoPlistFile();
+    const resourcesGroupAfterFirstRun =
+      getIOSProjectResourcesGroup()?.children.length;
+    const drawableAfterFirstRun = fs.readdirSync(
+      path.resolve(DIR, 'android/app/src/main/res/drawable'),
+    );
+    const fontAfterFirstRun = fs.readdirSync(
+      path.resolve(DIR, 'android/app/src/main/res/font'),
+    );
+
+    await linkAssets([], configMock as CLIConfig);
+    await linkAssets([], configMock as CLIConfig);
+
+    expect(readAndroidLinkAssetsManifestFile()).toEqual(
+      androidManifestAfterFirstRun,
+    );
+    expect(readIOSLinkAssetsManifestFile()).toEqual(iosManifestAfterFirstRun);
+    expect(readMainApplicationKotlinFile()).toEqual(
+      mainApplicationAfterFirstRun,
+    );
+    expect(readLatoXMLFontFile()).toEqual(latoXmlAfterFirstRun);
+    expect(readInfoPlistFile()).toEqual(infoPlistAfterFirstRun);
+    expect(getIOSProjectResourcesGroup()?.children.length).toBe(
+      resourcesGroupAfterFirstRun,
+    );
+    expect(
+      fs.readdirSync(path.resolve(DIR, 'android/app/src/main/res/drawable')),
+    ).toEqual(drawableAfterFirstRun);
+    expect(
+      fs.readdirSync(path.resolve(DIR, 'android/app/src/main/res/font')),
+    ).toEqual(fontAfterFirstRun);
   });
 });

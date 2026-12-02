@@ -1,5 +1,8 @@
+import type Transaction from '../helpers/transaction';
+
 type CopyAssetsOptions = {
   platformPath: string;
+  transaction: Transaction;
 };
 
 type AndroidCopyAssetsOptions = CopyAssetsOptions & {

@@ -39,17 +39,30 @@ const getManifest = (folderPath: string, platform: Platform): Manifest => ({
   read: (): AssetPathAndSHA1[] => {
     const initialData = readManifest(folderPath);
 
-    const newManifest = migrations
-      .filter((_, i) => i > (initialData.migIndex || -1))
-      .reduce(
-        (currData, mig, i) => ({
-          migIndex: i,
-          data: mig(currData.data || currData, platform),
-        }),
-        initialData,
-      );
+    // The oldest manifest version is a plain array of asset paths, without
+    // "migIndex" or "data" fields. Treat it as migIndex -1, so every
+    // migration runs from the start.
+    const hasMigIndex =
+      typeof initialData === 'object' &&
+      initialData !== null &&
+      !Array.isArray(initialData) &&
+      'migIndex' in initialData;
 
-    return newManifest.data;
+    const lastMigIndex = hasMigIndex
+      ? (initialData as ManifestFile).migIndex ?? -1
+      : -1;
+
+    let data: string[] | AssetPathAndSHA1[] = hasMigIndex
+      ? (initialData as ManifestFile).data ?? []
+      : (initialData as unknown as string[]);
+
+    migrations.forEach((migration, migrationIndex) => {
+      if (migrationIndex > lastMigIndex) {
+        data = migration(data, platform);
+      }
+    });
+
+    return data as AssetPathAndSHA1[];
   },
   write: (data: AssetPathAndSHA1[]) => {
     writeManifest(folderPath, {migIndex: migrationsLength - 1, data});

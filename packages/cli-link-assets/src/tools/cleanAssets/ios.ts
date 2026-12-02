@@ -4,11 +4,12 @@ import path from 'path';
 import xcode, {PBXFile} from 'xcode';
 import createGroupWithMessage from '../helpers/xcode/createGroupWithMessage';
 import getPlist from '../helpers/xcode/getPlist';
+import getPlistPath from '../helpers/xcode/getPlistPath';
 import writePlist from '../helpers/xcode/writePlist';
 import {CleanAssets, IOSCleanAssetsOptions} from './types';
 
 const cleanAssetsIOS: CleanAssets = (assetFiles, options) => {
-  const {platformPath, pbxprojFilePath, isFontAsset} =
+  const {platformPath, pbxprojFilePath, isFontAsset, transaction} =
     options as IOSCleanAssetsOptions;
 
   const project = xcode.project(pbxprojFilePath).parseSync();
@@ -17,6 +18,8 @@ const cleanAssetsIOS: CleanAssets = (assetFiles, options) => {
   if (!plist) {
     throw new CLIError('Failed to find PList file.');
   }
+
+  const plistFilePath = getPlistPath(project, platformPath);
 
   createGroupWithMessage(project, 'Resources');
 
@@ -43,6 +46,7 @@ const cleanAssetsIOS: CleanAssets = (assetFiles, options) => {
   }
 
   try {
+    transaction.capture(pbxprojFilePath);
     fs.writeFileSync(pbxprojFilePath, project.writeSync());
   } catch (e) {
     throw new CLIError(
@@ -51,6 +55,9 @@ const cleanAssetsIOS: CleanAssets = (assetFiles, options) => {
     );
   }
 
+  if (plistFilePath) {
+    transaction.capture(plistFilePath);
+  }
   writePlist(project, platformPath, plist);
 };
 

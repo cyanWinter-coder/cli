@@ -2,10 +2,11 @@ import {CLIError, logger} from '@react-native-community/cli-tools';
 import fs from 'fs';
 import path from 'path';
 import sha1File from '../../sha1File';
+import {convertToAndroidResourceName} from '../helpers/font/androidFontAssetHelpers';
+import Transaction from '../helpers/transaction';
 import {CleanAssets} from '../cleanAssets/types';
 import {CopyAssets} from '../copyAssets/types';
 import {AssetPathAndSHA1, Manifest} from '../manifest';
-
 type Platform = 'android' | 'ios';
 
 type AndroidPlatformConfig = {};
@@ -56,6 +57,9 @@ type LinkPlatformOptions = {
   copyAssets: CopyAssets;
   linkOptionsPerExt: LinkPlatformOptionsPerExt;
   otherLinkOptions: LinkOptionAndroidConfig | LinkOptionIOSConfig;
+  // Injected by linkAssets so that every platform shares the same
+  // transaction and can be rolled back together.
+  transaction?: Transaction;
 };
 
 type FileFilter = {
@@ -113,6 +117,100 @@ const filterAssetByAssetsWhichNotExists =
     );
   };
 
+/**
+ * Several Android assets of different extensions are copied into the same
+ * folder under a normalized resource name: "icon.png" and "icon.jpg" both
+ * become the "icon" drawable resource, and "font.ttf" / "font.otf" both land
+ * in "res/font". They would overwrite each other and fail the AAPT build.
+ *
+ * Names that only differ in case collide on case-insensitive file systems
+ * too, so they are treated as conflicts as well.
+ *
+ * The assets are grouped by the destination folder of every filter, since
+ * that is the actual scope in which file names must be unique.
+ */
+function validateAndroidResourceConflicts(
+  assets: AssetPathAndSHA1[],
+  fileFilters: FileFilter[],
+  platform: Platform,
+) {
+  if (platform !== 'android') {
+    return;
+  }
+
+  // Map every destination folder to the filters that copy files into it.
+  const filtersByFolder = new Map<string, FileFilter[]>();
+
+  for (const fileFilter of fileFilters) {
+    const options = fileFilter.options as
+      | LinkOptionAndroidConfig
+      | LinkOptionIOSConfig
+      | undefined;
+
+    // The iOS-style options and custom assets have no Android destination
+    // folder; custom assets keep their original names and never collide.
+    if (!options || !('path' in options) || !options.path) {
+      continue;
+    }
+
+    const folderFilters = filtersByFolder.get(options.path) ?? [];
+    folderFilters.push(fileFilter);
+    filtersByFolder.set(options.path, folderFilters);
+  }
+
+  const conflicts: AssetPathAndSHA1[][] = [];
+
+  filtersByFolder.forEach((folderFilters) => {
+    const assetsByResourceName = new Map<string, AssetPathAndSHA1[]>();
+
+    folderFilters.forEach((fileFilter) => {
+      assets.filter(fileFilter.filter).forEach((asset) => {
+        const targetName = convertToAndroidResourceName(
+          path.basename(asset.path),
+        );
+        // Compare on the lower-cased name without its extension, as Android
+        // identifies resources by name only; this catches both different
+        // extensions and casing collisions in one pass.
+        const resourceName = path
+          .basename(targetName, path.extname(targetName))
+          .toLowerCase();
+
+        const groupedAssets = assetsByResourceName.get(resourceName) ?? [];
+        groupedAssets.push(asset);
+        assetsByResourceName.set(resourceName, groupedAssets);
+      });
+    });
+
+    assetsByResourceName.forEach((groupedAssets) => {
+      // Exact same base name and extension is already handled by
+      // clearDuplicated, so every group with more than one distinct path is
+      // a real conflict (different extension, different casing, etc.).
+      const distinctAssets = uniqWith(
+        groupedAssets,
+        (a, b) => a.path === b.path,
+      );
+      if (distinctAssets.length > 1) {
+        conflicts.push(distinctAssets);
+      }
+    });
+  });
+
+  if (conflicts.length > 0) {
+    const conflictMessages = conflicts.map((conflictingAssets) => {
+      const fileList = conflictingAssets
+        .map((asset) => `"${path.basename(asset.path)}"`)
+        .join(', ');
+      return `  - ${fileList}`;
+    });
+
+    throw new CLIError(
+      `Found conflicting Android resource names. Resources sharing an Android resource name but using different extensions or casing cannot coexist, as they would overwrite each other and break the Android build:\n${conflictMessages.join(
+        '\n',
+      )}\nPlease rename the conflicting assets so each Android resource name is unique.`,
+    );
+  }
+}
+
 function linkPlatform({
   name,
   platform,
@@ -124,7 +222,10 @@ function linkPlatform({
   copyAssets,
   linkOptionsPerExt,
   otherLinkOptions,
+  transaction: transactionOption,
 }: LinkPlatformOptions) {
+  // linkAssets always injects the shared transaction.
+  const transaction = transactionOption as Transaction;
   let showAndroidRelinkingWarning = false;
 
   let previouslyLinkedAssets: AssetPathAndSHA1[] = [];
@@ -186,6 +287,12 @@ function linkPlatform({
       options: otherLinkOptions,
     });
 
+  // Verify every asset can be written without overwriting another one before
+  // touching the platform projects. This keeps Android and iOS consistent and
+  // makes the failure independent of copy order. The shared transaction
+  // rolls back every platform if any of them fails.
+  validateAndroidResourceConflicts(assets, fileFilters, platform);
+
   for (const fileFilter of fileFilters) {
     const assetsToUnlink = previouslyLinkedAssets
       .filter(fileFilter.filter)
@@ -237,11 +344,13 @@ function linkPlatform({
               platformAssetsPath: androidAssetsPath!,
               shouldUseFontXMLFiles: false,
               isResourceFile: isAndroidResourceFile!,
+              transaction,
             }
           : {
               platformPath: platformPath,
               pbxprojFilePath: iosPbxprojFilePath!,
               isFontAsset: isIOSFontAsset!,
+              transaction,
             },
       );
 
@@ -260,11 +369,13 @@ function linkPlatform({
               platformAssetsPath: androidAssetsPath!,
               shouldUseFontXMLFiles: shouldUseAndroidFontXMLFiles!,
               isResourceFile: isAndroidResourceFile!,
+              transaction,
             }
           : {
               platformPath: platformPath,
               pbxprojFilePath: iosPbxprojFilePath!,
               isFontAsset: isIOSFontAsset!,
+              transaction,
             },
       );
     }
@@ -288,11 +399,13 @@ function linkPlatform({
               platformAssetsPath: androidAssetsPath!,
               shouldUseFontXMLFiles: shouldUseAndroidFontXMLFiles!,
               isResourceFile: isAndroidResourceFile!,
+              transaction,
             }
           : {
               platformPath: platformPath,
               pbxprojFilePath: iosPbxprojFilePath!,
               isFontAsset: isIOSFontAsset!,
+              transaction,
             },
       );
     }
@@ -307,11 +420,13 @@ function linkPlatform({
               platformAssetsPath: androidAssetsPath!,
               shouldUseFontXMLFiles: shouldUseAndroidFontXMLFiles!,
               isResourceFile: isAndroidResourceFile!,
+              transaction,
             }
           : {
               platformPath: platformPath,
               pbxprojFilePath: iosPbxprojFilePath!,
               isFontAsset: isIOSFontAsset!,
+              transaction,
             },
       );
     }

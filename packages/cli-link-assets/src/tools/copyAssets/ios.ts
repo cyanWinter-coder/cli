@@ -4,6 +4,7 @@ import path from 'path';
 import xcode, {PBXFile} from 'xcode';
 import createGroupWithMessage from '../helpers/xcode/createGroupWithMessage';
 import getPlist from '../helpers/xcode/getPlist';
+import getPlistPath from '../helpers/xcode/getPlistPath';
 import writePlist from '../helpers/xcode/writePlist';
 import {CopyAssets, IOSCopyAssetsOptions} from './types';
 
@@ -12,7 +13,7 @@ import {CopyAssets, IOSCopyAssetsOptions} from './types';
  * except it does not copy assets but creates Xcode Group references
  */
 const copyAssets: CopyAssets = (assetFiles, options) => {
-  const {platformPath, pbxprojFilePath, isFontAsset} =
+  const {platformPath, pbxprojFilePath, isFontAsset, transaction} =
     options as IOSCopyAssetsOptions;
 
   const project = xcode.project(pbxprojFilePath).parseSync();
@@ -21,6 +22,8 @@ const copyAssets: CopyAssets = (assetFiles, options) => {
   if (!plist) {
     throw new CLIError('Failed to find PList file.');
   }
+
+  const plistFilePath = getPlistPath(project, platformPath);
 
   createGroupWithMessage(project, 'Resources');
 
@@ -45,6 +48,7 @@ const copyAssets: CopyAssets = (assetFiles, options) => {
   }
 
   try {
+    transaction.capture(pbxprojFilePath);
     fs.writeFileSync(pbxprojFilePath, project.writeSync());
   } catch (e) {
     throw new CLIError(
@@ -53,6 +57,9 @@ const copyAssets: CopyAssets = (assetFiles, options) => {
     );
   }
 
+  if (plistFilePath) {
+    transaction.capture(plistFilePath);
+  }
   writePlist(project, platformPath, plist);
 };
 

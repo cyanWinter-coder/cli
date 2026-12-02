@@ -27,6 +27,7 @@ const cleanAssetsAndroid: CleanAssets = (assetFiles, options) => {
     platformAssetsPath,
     shouldUseFontXMLFiles,
     isResourceFile,
+    transaction,
   } = options as AndroidCleanAssetsOptions;
   const isUsingKotlin = isProjectUsingKotlin(platformPath);
 
@@ -38,6 +39,7 @@ const cleanAssetsAndroid: CleanAssets = (assetFiles, options) => {
         : path.basename(file);
       const filePath = path.join(platformAssetsPath, fileName);
       try {
+        transaction.capture(filePath);
         fs.removeSync(filePath);
       } catch (e) {
         throw new CLIError(
@@ -58,6 +60,7 @@ const cleanAssetsAndroid: CleanAssets = (assetFiles, options) => {
       convertToAndroidResourceName(path.basename(file)),
     );
 
+    transaction.capture(fontFilePath);
     const font = readAndParseFontFile(fontFilePath);
 
     // Build the font family's map, where each key is the font family name,
@@ -98,6 +101,7 @@ const cleanAssetsAndroid: CleanAssets = (assetFiles, options) => {
 
     if (fs.existsSync(xmlFilePath)) {
       // XML font file already exists, so we remove the entries.
+      transaction.capture(xmlFilePath);
       xmlObject = readAndParseFontXMLFile(xmlFilePath);
 
       fontFamilyData.files.forEach((file) => {
@@ -147,6 +151,7 @@ const cleanAssetsAndroid: CleanAssets = (assetFiles, options) => {
 
     try {
       // Write the modified contents to MainApplication file.
+      transaction.capture(mainApplicationFilePath);
       fs.writeFileSync(mainApplicationFilePath, mainApplicationFileData);
     } catch (e) {
       throw new CLIError(

@@ -122,3 +122,15 @@ Image assets are linked by editing `project.pbxproj` and adding them as Resource
 ### Manifest files
 
 In both platforms, linked assets are tracked using the `link-assets-manifest.json` files which are stored in both `android/` and `ios/` folders. **They are necessary to track which assets are currently linked, and if the tool needs to add new ones or remove old assets during linking process, so make sure to commit them!**
+
+Older manifest versions are migrated automatically the next time `link-assets` runs. Every migration is applied exactly once, based on the stored migration index, so re-running the command never migrates an already up-to-date manifest.
+
+### Android resource name conflicts
+
+Android identifies resources by name only, regardless of their extension. Two assets such as `icon.png` and `icon.jpg` both resolve to the same `icon` drawable resource and would overwrite each other and break the Android build. The same applies to font files in `res/font` (e.g. `font.ttf` and `font.otf`) and to names that differ only in casing (`Logo.png` vs `logo.png`), which collide on case-insensitive file systems.
+
+Before touching the native projects, `link-assets` validates every destination folder and fails with a clear error listing the conflicting files. No file is copied in that case, so rename the conflicting assets so each Android resource name is unique and run the command again.
+
+### Failure rollback
+
+Linking is wrapped in a transaction shared by the Android and iOS projects. If copying or editing any file fails halfway through a run, every change made during that run is rolled back and both platforms are restored to their previous state, leaving the project consistent and ready for a successful retry. Running `link-assets` (or removing assets and running it again to unlink them) repeatedly is safe: unchanged assets are skipped and the result stays idempotent.
