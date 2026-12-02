@@ -23,7 +23,10 @@ const handlePortUnavailable = async (
   } else {
     const {change} = await askForPortChange(port, nextPort);
 
-    if (change) {
+    // `prompts` resolves with an empty object when the prompt is cancelled or
+    // cannot run (e.g. on CI without a TTY). Default to the available port
+    // instead of leaving the CLI without one.
+    if (change !== false) {
       port = nextPort;
     } else {
       packager = false;
