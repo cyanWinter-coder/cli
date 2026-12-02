@@ -1,4 +1,4 @@
-import {getLoader, logger} from '@react-native-community/cli-tools';
+import {getLoader, logger, CLIError} from '@react-native-community/cli-tools';
 import execa from 'execa';
 import fs from 'fs';
 import path from 'path';
@@ -36,7 +36,7 @@ export const createGitRepository = async (folder: string) => {
   try {
     version = JSON.parse(
       fs.readFileSync(
-        path.join('node_modules/react-native/package.json'),
+        path.join(folder, 'node_modules/react-native/package.json'),
         'utf8',
       ),
     ).version;
@@ -61,10 +61,14 @@ export const createGitRepository = async (folder: string) => {
     );
     loader.succeed();
   } catch (e) {
-    loader.stop();
+    loader.fail();
     logger.debug(
       'Could not create an empty Git repository, error: ',
       e as string,
+    );
+    throw new CLIError(
+      'An error occurred while creating the Git repository.',
+      e as Error,
     );
   }
 };

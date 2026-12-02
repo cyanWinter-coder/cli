@@ -67,6 +67,17 @@ test('init fails if the directory already exists and --replace-directory false',
   );
 });
 
+test('init leaves no half-created directory when the name is invalid', () => {
+  const invalidName = '1-invalid-name';
+
+  const {exitCode} = runCLI(DIR, ['init', invalidName], {
+    expectedFailure: true,
+  });
+
+  expect(exitCode).toBe(1);
+  expect(fs.existsSync(path.join(DIR, invalidName))).toBe(false);
+});
+
 test('init should ask and print files in directory if exist', () => {
   fs.mkdirSync(path.join(DIR, PROJECT_NAME));
   fs.writeFileSync(path.join(DIR, PROJECT_NAME, 'package.json'), '{}');

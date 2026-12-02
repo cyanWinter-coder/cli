@@ -113,21 +113,28 @@ function getConflictsForDirectory(directory: string) {
   return readdirSync(directory);
 }
 
-async function setProjectDirectory(
+/**
+ * Resolves conflicts on the target directory *before* anything is
+ * downloaded or created. Returns whether the directory existed beforehand.
+ * A directory that did not exist is removed again when initialization fails,
+ * so no half-finished project is left behind. An existing directory (even one
+ * we emptied after user confirmation) is left in place on failure.
+ */
+async function resolveProjectDirectory(
   directory: string,
   replaceDirectory: string,
-) {
+): Promise<boolean> {
   const directoryExists = doesDirectoryExist(directory);
 
   if (replaceDirectory === 'false' && directoryExists) {
     throw new DirectoryAlreadyExistsError(directory);
   }
 
-  let deleteDirectory = false;
+  if (replaceDirectory === 'true') {
+    return directoryExists;
+  }
 
-  if (replaceDirectory === 'true' && directoryExists) {
-    deleteDirectory = true;
-  } else if (directoryExists) {
+  if (directoryExists) {
     const conflicts = getConflictsForDirectory(directory);
 
     if (conflicts.length > 0) {
@@ -147,21 +154,24 @@ async function setProjectDirectory(
         message: 'Do you want to replace existing files?',
       });
 
-      deleteDirectory = replace;
-
       if (!replace) {
         throw new DirectoryAlreadyExistsError(directory);
       }
     }
   }
 
+  return directoryExists;
+}
+
+function createProjectDirectory(directory: string, replace: boolean): string {
+  const projectDirectory = path.resolve(directory);
+
   try {
-    if (deleteDirectory) {
-      fs.removeSync(directory);
+    if (replace) {
+      fs.removeSync(projectDirectory);
     }
 
-    fs.mkdirSync(directory, {recursive: true});
-    process.chdir(directory);
+    fs.mkdirSync(projectDirectory, {recursive: true});
   } catch (error) {
     throw new CLIError(
       'Error occurred while trying to create project directory.',
@@ -169,7 +179,7 @@ async function setProjectDirectory(
     );
   }
 
-  return process.cwd();
+  return projectDirectory;
 }
 
 function getTemplateName(cwd: string) {
@@ -190,6 +200,53 @@ function setEmptyHashForCachedDependencies(projectName: string) {
     'dependencies',
     createHash('md5').update('').digest('hex'),
   );
+}
+
+interface PreparedTemplate {
+  templateSourceDir: string;
+  templateName: string;
+  templateConfig: ReturnType<typeof getTemplateConfig>;
+}
+
+/**
+ * Downloads and resolves the template in a temporary directory. Everything
+ * that can fail because of a bad template URI, network or invalid template
+ * happens here, before the target project directory is created.
+ */
+async function prepareTemplate(
+  templateUri: string,
+  packageManager: PackageManager.PackageManager,
+  yarnConfigOptions: Record<string, string> | undefined,
+): Promise<PreparedTemplate> {
+  const loader = getLoader({text: 'Downloading template'});
+  const templateSourceDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), 'rncli-init-template-'),
+  );
+
+  try {
+    loader.start();
+
+    await installTemplatePackage(
+      templateUri,
+      templateSourceDir,
+      packageManager,
+      yarnConfigOptions,
+    );
+
+    loader.succeed();
+    loader.start('Resolving template');
+
+    const templateName = getTemplateName(templateSourceDir);
+    const templateConfig = getTemplateConfig(templateName, templateSourceDir);
+
+    loader.succeed();
+
+    return {templateSourceDir, templateName, templateConfig};
+  } catch (error) {
+    loader.fail();
+    fs.removeSync(templateSourceDir);
+    throw error;
+  }
 }
 
 async function createFromTemplate({
@@ -227,31 +284,33 @@ async function createFromTemplate({
   // if the project with the name already has cache, remove the cache to avoid problems with pods installation
   cacheManager.removeProjectCache(projectName);
 
-  const projectDirectory = await setProjectDirectory(
+  // Resolve every conflict and download the template before touching the
+  // target directory. A failure here therefore leaves no half-created project.
+  const directoryExistedBefore = await resolveProjectDirectory(
     directory,
     String(replaceDirectory),
   );
+  const shouldReplaceDirectory =
+    replaceDirectory === 'true' && directoryExistedBefore;
 
-  const loader = getLoader({text: 'Downloading template'});
-  const templateSourceDir = fs.mkdtempSync(
-    path.join(os.tmpdir(), 'rncli-init-template-'),
+  const preparedTemplate = await prepareTemplate(
+    templateUri,
+    packageManager,
+    yarnConfigOptions,
   );
+  const {templateSourceDir, templateName, templateConfig} = preparedTemplate;
+
+  const projectDirectory = createProjectDirectory(
+    directory,
+    shouldReplaceDirectory,
+  );
+  process.chdir(projectDirectory);
+
+  const loader = getLoader({text: 'Processing template'});
 
   try {
     loader.start();
 
-    await installTemplatePackage(
-      templateUri,
-      templateSourceDir,
-      packageManager,
-      yarnConfigOptions,
-    );
-
-    loader.succeed();
-    loader.start('Copying template');
-
-    const templateName = getTemplateName(templateSourceDir);
-    const templateConfig = getTemplateConfig(templateName, templateSourceDir);
     await copyTemplate(
       templateName,
       templateConfig.templateDir,
@@ -259,7 +318,6 @@ async function createFromTemplate({
     );
 
     loader.succeed();
-    loader.start('Processing template');
 
     await changePlaceholderInTemplate({
       projectName,
@@ -273,7 +331,6 @@ async function createFromTemplate({
       await bumpYarnVersion(projectDirectory);
     }
 
-    loader.succeed();
     const {postInitScript} = templateConfig;
     if (postInitScript) {
       loader.info('Executing post init script ');
@@ -357,19 +414,18 @@ async function createFromTemplate({
       didInstallPods = false;
       loader.succeed('Dependencies installation skipped');
     }
-
-    fs.removeSync(templateSourceDir);
   } catch (e) {
-    logger.log('\n');
-    if (e instanceof CLIError) {
-      logger.error(e.message);
-    } else if (e instanceof Error) {
-      logger.error(`An unexpected error occurred: ${e.message}.`);
+    loader.fail();
+    // Leave the directory before removing it. Directories that already
+    // existed before init (including ones the user agreed to replace) are
+    // preserved. The outer flow reports the error.
+    process.chdir(path.dirname(projectDirectory));
+    if (!directoryExistedBefore) {
+      fs.removeSync(projectDirectory);
     }
-    didInstallPods = false;
-    logger.debug(e as any);
+    throw e;
+  } finally {
     fs.removeSync(templateSourceDir);
-    process.exit(1);
   }
 
   return {didInstallPods, spmSetup};
@@ -554,23 +610,38 @@ export default (async function initialize(
     );
   }
 
-  const {didInstallPods, spmSetup} = await createProject(
-    projectName,
-    directoryName,
-    version,
-    shouldBumpYarnVersion,
-    options,
-  );
+  // Everything below this line can create or overwrite the target directory.
+  // If it fails, a directory that this run created is removed so that no
+  // half-initialized project remains. Pre-existing directories are kept.
+  const projectDirectoryExistedBefore = doesDirectoryExist(projectFolder);
 
-  if (shouldCreateGitRepository && !options.skipGitInit) {
-    await createGitRepository(projectFolder);
+  try {
+    const {didInstallPods, spmSetup} = await createProject(
+      projectName,
+      directoryName,
+      version,
+      shouldBumpYarnVersion,
+      options,
+    );
+
+    if (shouldCreateGitRepository && !options.skipGitInit) {
+      await createGitRepository(projectFolder);
+    }
+
+    const isSpmSetupPending =
+      options.skipInstall && isSpmExpected(templateReactNativeVersion, options);
+
+    printRunInstructions(projectFolder, projectName, {
+      showPodsInstructions: !didInstallPods,
+      spmSetup: isSpmSetupPending ? 'pending' : spmSetup,
+    });
+  } catch (e) {
+    if (!projectDirectoryExistedBefore && doesDirectoryExist(projectFolder)) {
+      if (process.cwd() !== root) {
+        process.chdir(root);
+      }
+      fs.removeSync(projectFolder);
+    }
+    throw e;
   }
-
-  const isSpmSetupPending =
-    options.skipInstall && isSpmExpected(templateReactNativeVersion, options);
-
-  printRunInstructions(projectFolder, projectName, {
-    showPodsInstructions: !didInstallPods,
-    spmSetup: isSpmSetupPending ? 'pending' : spmSetup,
-  });
 });

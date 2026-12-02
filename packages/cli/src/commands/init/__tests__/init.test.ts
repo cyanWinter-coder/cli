@@ -1,4 +1,6 @@
 import fs from 'fs';
+import fsExtra from 'fs-extra';
+import os from 'os';
 import path from 'path';
 import execa from 'execa';
 import * as cliTools from '@react-native-community/cli-tools';
@@ -14,9 +16,17 @@ import {
 } from '../../../../../../jest/helpers';
 import * as PackageManager from '../../../tools/packageManager';
 import {npmResolveConcreteVersion} from '../../../tools/npm';
-import {installTemplatePackage, getTemplateConfig} from '../template';
+import {
+  installTemplatePackage,
+  getTemplateConfig,
+  copyTemplate,
+} from '../template';
 import {createTemplateUri} from '../version';
-import {checkGitInstallation} from '../git';
+import {
+  checkGitInstallation,
+  checkIfFolderIsGitRepo,
+  createGitRepository,
+} from '../git';
 import printRunInstructions from '../printRunInstructions';
 import initialize from '../init';
 import type {Options} from '../types';
@@ -52,6 +62,8 @@ jest.mock('../version', () => ({
 }));
 jest.mock('../git', () => ({
   checkGitInstallation: jest.fn(),
+  checkIfFolderIsGitRepo: jest.fn(),
+  createGitRepository: jest.fn(),
 }));
 jest.mock('../template');
 jest.mock('../editTemplate');
@@ -115,6 +127,8 @@ beforeEach(() => {
   (npmResolveConcreteVersion as jest.Mock).mockResolvedValue('0.88.0');
   (createTemplateUri as jest.Mock).mockResolvedValue('template-uri');
   (checkGitInstallation as jest.Mock).mockResolvedValue(false);
+  (checkIfFolderIsGitRepo as jest.Mock).mockResolvedValue(false);
+  (createGitRepository as jest.Mock).mockResolvedValue(undefined);
   (installTemplatePackage as jest.Mock).mockImplementation(
     async (_uri: string, templateSourceDir: string) => {
       writeFiles(templateSourceDir, {
@@ -130,9 +144,6 @@ beforeEach(() => {
   (findPodRunner as jest.Mock).mockResolvedValue('system');
   (cliTools.getLoader as jest.Mock).mockReturnValue(new cliTools.NoopLoader());
   (cliTools.prompt as jest.Mock).mockResolvedValue({installCocoapods: true});
-  jest.spyOn(process, 'exit').mockImplementation((code) => {
-    throw new Error(`process.exit(${code})`);
-  });
 });
 
 afterEach(() => {
@@ -293,5 +304,107 @@ describe('init on macOS', () => {
         expect.objectContaining({spmSetup: 'done'}),
       );
     });
+  });
+});
+
+describe('init failure handling', () => {
+  it('rejects an invalid project name without creating anything', async () => {
+    await expect(initialize(['1-invalid-name'], {} as Options)).rejects.toThrow(
+      'not a valid name',
+    );
+
+    expect(fs.existsSync(PROJECT_DIR)).toBe(false);
+    expect(installTemplatePackage).not.toHaveBeenCalled();
+  });
+
+  it('rejects the template/version conflict before creating the directory', async () => {
+    (npmResolveConcreteVersion as jest.Mock).mockResolvedValue('0.74.0');
+
+    await expect(
+      init({template: 'my-template', version: '0.74.0'}),
+    ).rejects.toThrow('only one of these');
+
+    expect(fs.existsSync(PROJECT_DIR)).toBe(false);
+    expect(installTemplatePackage).not.toHaveBeenCalled();
+  });
+
+  it('does not create the target directory when the template download fails', async () => {
+    (installTemplatePackage as jest.Mock).mockRejectedValue(
+      new Error('404 Not Found'),
+    );
+
+    await expect(init()).rejects.toThrow('404 Not Found');
+
+    expect(fs.existsSync(PROJECT_DIR)).toBe(false);
+    expect(copyTemplate).not.toHaveBeenCalled();
+  });
+
+  it('removes the temp directory when the template download fails', async () => {
+    const mkdtempSpy = jest.spyOn(fsExtra, 'mkdtempSync');
+    const removeSpy = jest.spyOn(fsExtra, 'removeSync');
+    (installTemplatePackage as jest.Mock).mockRejectedValue(
+      new Error('network down'),
+    );
+
+    await expect(init()).rejects.toThrow('network down');
+
+    const tempDir = mkdtempSpy.mock.results[0]?.value as string;
+    expect(
+      tempDir.startsWith(path.join(os.tmpdir(), 'rncli-init-template-')),
+    ).toBe(true);
+    expect(removeSpy).toHaveBeenCalledWith(tempDir);
+    expect(fs.existsSync(tempDir)).toBe(false);
+  });
+
+  it('does not create the target directory when the template is invalid', async () => {
+    (getTemplateConfig as jest.Mock).mockImplementation(() => {
+      throw new Error("Couldn't find the template config");
+    });
+
+    await expect(init()).rejects.toThrow('template config');
+
+    expect(fs.existsSync(PROJECT_DIR)).toBe(false);
+    expect(copyTemplate).not.toHaveBeenCalled();
+  });
+
+  it('cleans up the created directory when scaffolding fails afterwards', async () => {
+    (copyTemplate as jest.Mock).mockRejectedValue(new Error('disk full'));
+
+    await expect(init()).rejects.toThrow('disk full');
+
+    expect(fs.existsSync(PROJECT_DIR)).toBe(false);
+    expect(process.cwd()).toBe(ROOT);
+  });
+
+  it('keeps a pre-existing directory in place when scaffolding fails', async () => {
+    fs.mkdirSync(PROJECT_DIR, {recursive: true});
+    fs.writeFileSync(path.join(PROJECT_DIR, 'user-file.txt'), 'keep me');
+    (copyTemplate as jest.Mock).mockRejectedValue(new Error('disk full'));
+
+    await expect(init({replaceDirectory: 'true'})).rejects.toThrow('disk full');
+
+    expect(fs.existsSync(PROJECT_DIR)).toBe(true);
+    expect(process.cwd()).toBe(ROOT);
+  });
+
+  it('cleans up the project when git initialization fails', async () => {
+    (checkGitInstallation as jest.Mock).mockResolvedValue(true);
+    (createGitRepository as jest.Mock).mockRejectedValue(
+      new Error('git failed'),
+    );
+
+    await expect(init()).rejects.toThrow('git failed');
+
+    expect(fs.existsSync(PROJECT_DIR)).toBe(false);
+    expect(printRunInstructions).not.toHaveBeenCalled();
+  });
+
+  it('initializes the git repository after a successful scaffolding', async () => {
+    (checkGitInstallation as jest.Mock).mockResolvedValue(true);
+
+    await init();
+
+    expect(createGitRepository).toHaveBeenCalledWith(PROJECT_DIR);
+    expect(printRunInstructions).toHaveBeenCalled();
   });
 });
