@@ -7,7 +7,6 @@
  */
 
 import path from 'path';
-import fs from 'fs';
 import findAndroidDir from './findAndroidDir';
 import findManifest from './findManifest';
 import findPackageClassName from './findPackageClassName';
@@ -26,6 +25,40 @@ import {findComponentDescriptors} from './findComponentDescriptors';
 import {findBuildGradle} from './findBuildGradle';
 import {CLIError} from '@react-native-community/cli-tools';
 import getMainActivity from './getMainActivity';
+import {resolveAppName} from './resolveAppName';
+
+export {default as findManifest, findManifestCandidates} from './findManifest';
+export type {ManifestCandidate, FindManifestOptions} from './findManifest';
+export {
+  default as findPackageClassName,
+  findPackageClassCandidates,
+  matchClassName,
+} from './findPackageClassName';
+export type {PackageClassCandidate} from './findPackageClassName';
+export {
+  findComponentDescriptors,
+  findComponentDescriptorSources,
+} from './findComponentDescriptors';
+export type {ComponentDescriptorSource} from './findComponentDescriptors';
+export {
+  resolveAndroidConfig,
+  clearAndroidConfigCache,
+} from './resolveAndroidConfig';
+export type {
+  AndroidConfigResolution,
+  AndroidConfigResolutionStatus,
+  AndroidConfigCandidate,
+  AndroidConfigConflict,
+  ResolvedAndroidConfig,
+  ResolveAndroidConfigOptions,
+} from './resolveAndroidConfig';
+export {resolveAppName} from './resolveAppName';
+export {rankAndroidPaths, classifyAndroidPath} from './discoveryPriority';
+export type {
+  RankedCandidate,
+  ClassifiedAndroidPath,
+  SourceSetKind,
+} from './discoveryPriority';
 
 /**
  * Gets android project config by analyzing given folder and taking some
@@ -43,7 +76,7 @@ export function projectConfig(
 
   const sourceDir = path.join(root, src);
 
-  const appName = getAppName(sourceDir, userConfig.appName);
+  const appName = resolveAppName(sourceDir, userConfig.appName);
 
   const manifestPath = userConfig.manifestPath
     ? path.join(sourceDir, userConfig.manifestPath)
@@ -88,19 +121,6 @@ function getApplicationId(buildGradlePath: string, packageName: string) {
     appId = applicationId;
   }
   return appId;
-}
-
-function getAppName(sourceDir: string, userConfigAppName: string | undefined) {
-  let appName = '';
-  if (
-    typeof userConfigAppName === 'string' &&
-    fs.existsSync(path.join(sourceDir, userConfigAppName))
-  ) {
-    appName = userConfigAppName;
-  } else if (fs.existsSync(path.join(sourceDir, 'app'))) {
-    appName = 'app';
-  }
-  return appName;
 }
 
 /**
